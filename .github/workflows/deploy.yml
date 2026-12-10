@@ -130,10 +130,18 @@ jobs:
         run: |
           set -eu
           cd "$IAC_DIR"
+          # The minio/mc images are pinned here rather than left to the pack
+          # defaults: the vars file is gitignored and lives only on the Pi, so
+          # it could override the defaults with the broken images (quay.io
+          # now 401s the anonymous pull, and the official images are not on
+          # Docker Hub). A --var beats the vars file, so this holds the fix
+          # no matter what that file contains.
           nomad-pack run packs/museum \
             -f "$VARS_FILE" \
             --var image="${{ steps.build.outputs.tag }}" \
-            --var seed_mode=${{ inputs.seed_mode || false }}
+            --var seed_mode=${{ inputs.seed_mode || false }} \
+            --var minio_image=alpine/minio:latest-release \
+            --var mc_image=drpsychick/minio-client:latest
 
       - name: Verify the API is serving
         run: |
