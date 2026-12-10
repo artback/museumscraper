@@ -216,6 +216,13 @@ jobs:
               printf '%s\n' "$ALLOC_OUT" | head -100
               echo '--- minio task log (last 200 lines) ---'
               nomad alloc logs -tail -n=200 "$ALLOC" minio 2>&1 || true
+              # MinIO prints its fatal config errors (bad root credentials, an
+              # unreachable notification target, a data-directory error) to
+              # stderr, and the docker driver keeps that separate from stdout,
+              # so a failed minio start can leave the stdout log completely
+              # empty. Capture stderr too, or the real error is invisible.
+              echo '--- minio task STDERR (last 200 lines) ---'
+              nomad alloc logs -stderr -tail -n=200 "$ALLOC" minio 2>&1 || true
               echo '--- minio-init task log (last 40 lines) ---'
               nomad alloc logs -tail -n=40 "$ALLOC" minio-init 2>&1 || true
               echo '--- wait-for-kafka task log (last 40 lines) ---'
