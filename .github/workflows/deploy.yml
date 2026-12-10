@@ -89,17 +89,23 @@ jobs:
           # gains GITHUB_TOKEN, delete the secret and this branch becomes dead
           # code.
           #
-          # Passed as an extra header rather than embedded in the remote URL:
-          # the URL form would leak the token into any git error message, and
-          # it would persist a stale credential in .git/config after the token
-          # is revoked. credential.helper= keeps a stale helper credential on
-          # the Pi from conflicting with the header.
+          # GitHub's git endpoint accepts Basic auth only (a Bearer header is
+          # rejected with 401, after which git prompts for a username the
+          # runner cannot answer), and the token must not sit in the remote
+          # URL: that would persist a stale credential in .git/config after
+          # the token is revoked, and leak into any git error message. A
+          # throwaway credential-store file hands the token to git as Basic
+          # auth for this one fetch and is deleted before the step ends.
           if [ -n "${GITHUB_TOKEN:-}" ]; then
             TOKEN="$GITHUB_TOKEN"
           else
             TOKEN="${IAC_FETCH_TOKEN:?set the IAC_FETCH_TOKEN repository secret}"
           fi
-          git -C "$IAC_DIR" -c credential.helper= -c "http.https://github.com/.extraheader=Authorization: Bearer $TOKEN" fetch --quiet origin main
+          CRED_FILE="$(mktemp)"
+          trap 'rm -f "$CRED_FILE"' EXIT
+          printf 'https://x-access-token:%s@github.com\n' "$TOKEN" > "$CRED_FILE"
+          chmod 600 "$CRED_FILE"
+          git -C "$IAC_DIR" -c credential.helper="!git credential-store --file=$CRED_FILE" fetch --quiet origin main
           git -C "$IAC_DIR" reset --hard --quiet origin/main
           echo "iac at $(git -C "$IAC_DIR" rev-parse --short HEAD)"
 
