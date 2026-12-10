@@ -1,0 +1,133 @@
+# Syncs the homelab watchdog onto the Pi from the iac repository and proves
+# the required-services check works before trusting it.
+#
+# Why a workflow rather than ansible: the watchdog and its env file are
+# "managed by ansible", but re-running the resilience role needs an interactive
+# machine, and the gap this closes (the 2026-12-10 MinIO outage sat silent
+# because a deregistered service is invisible to the critical-check alert)
+# cannot wait. The ansible sources in the same repository are updated in the
+# same commit, so a future ansible run renders the same content.
+#
+# Dispatch manually. The concurrency group is shared with the deploy workflow
+# on purpose: both step into the same IaC checkout.
+name: Sync the homelab watchdog
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: nomad-deploy
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: [self-hosted, Linux, ARM64]
+
+    env:
+      IAC_DIR: /opt/iac_jonathan
+      # The four services the museum job registers. Adjust if the pipeline is
+      # deployed with enable_pipeline=false (minio and kafka would false-alarm).
+      REQUIRED_SERVICES: "museum-minio museum-api museum-kafka museum-postgres"
+
+    steps:
+      - name: Update the IaC checkout
+        env:
+          IAC_FETCH_TOKEN: ${{ secrets.IAC_FETCH_TOKEN }}
+        run: |
+          set -eu
+          # Same credential dance as the deploy workflow: the runner may not
+          # carry GITHUB_TOKEN, and a token in the remote URL would persist
+          # after revocation.
+          if [ -n "${GITHUB_TOKEN:-}" ]; then
+            TOKEN="$GITHUB_TOKEN"
+          else
+            TOKEN="${IAC_FETCH_TOKEN:?set the IAC_FETCH_TOKEN repository secret}"
+          fi
+          CRED_FILE="$(mktemp)"
+          trap 'rm -f "$CRED_FILE"' EXIT
+          printf 'https://x-access-token:%s@github.com\n' "$TOKEN" > "$CRED_FILE"
+          chmod 600 "$CRED_FILE"
+          git -C "$IAC_DIR" -c credential.helper="!git credential-store --file=$CRED_FILE" fetch --quiet origin main
+          git -C "$IAC_DIR" reset --hard --quiet origin/main
+          echo "iac at $(git -C "$IAC_DIR" rev-parse --short HEAD)"
+
+      - name: Install the watchdog script and the required-services variable
+        run: |
+          set -eu
+          SRC="$IAC_DIR/ansible/roles/resilience/files/homelab-watchdog"
+          [ -r "$SRC" ] || { echo "watchdog script missing from the IaC checkout: $SRC" >&2; exit 1; }
+          grep -q 'required service missing from consul' "$SRC" || {
+            echo "the checkout's watchdog lacks the required-services check — wrong commit?" >&2
+            exit 1
+          }
+
+          # The script and the env file are root-owned. Run as root when we
+          # already are, otherwise through passwordless sudo; if neither works,
+          # say so clearly rather than leaving a half-installed watchdog.
+          as_root() {
+            if [ "$(id -u)" = "0" ]; then
+              "$@"
+            elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+              sudo "$@"
+            else
+              return 125
+            fi
+          }
+
+          if as_root cp "$SRC" /usr/local/sbin/homelab-watchdog.new &&
+             as_root chmod 755 /usr/local/sbin/homelab-watchdog.new &&
+             as_root mv /usr/local/sbin/homelab-watchdog.new /usr/local/sbin/homelab-watchdog; then
+            echo "watchdog script installed"
+          else
+            echo "cannot replace /usr/local/sbin/homelab-watchdog: the runner needs root or passwordless sudo" >&2
+            exit 1
+          fi
+
+          if as_root sh -c 'grep -q "^REQUIRED_SERVICES=" /etc/homelab-watchdog.env'; then
+            echo "REQUIRED_SERVICES already present in /etc/homelab-watchdog.env"
+          elif as_root sh -c "echo \"REQUIRED_SERVICES=\\\"$REQUIRED_SERVICES\\\"\" >> /etc/homelab-watchdog.env"; then
+            echo "REQUIRED_SERVICES added to /etc/homelab-watchdog.env"
+          else
+            echo "cannot write /etc/homelab-watchdog.env: the runner needs root or passwordless sudo" >&2
+            exit 1
+          fi
+          echo '--- env file now reads ---'
+          as_root cat /etc/homelab-watchdog.env | sed 's/\(TELEGRAM_TOKEN=\).*/\1<redacted>/; s/\(API_KEY=\).*/\1<redacted>/' || true
+
+      - name: Prove the check detects a missing service (dry run, no alert sent)
+        run: |
+          set -eu
+          # A test env file with one service that does not exist: the watchdog
+          # must flag it and exit 1. ALERT_ENV_FILE points at an empty file so
+          # the homelab-alert child it execs drops the message instead of
+          # sending a Telegram message. The state file is a scratch path, so
+          # the real watchdog state is untouched and its next real run
+          # transition-fires normally.
+          T="$(mktemp -d)"
+          cat > "$T/env" <<EOF
+          CONSUL_ADDR=http://127.0.0.1:8500
+          WATCHED_UNITS=consul nomad docker tailscaled
+          REQUIRED_SERVICES="$REQUIRED_SERVICES no-such-service"
+          STATE_FILE=$T/state
+          EOF
+          if ALERT_ENV_FILE=/dev/null WATCHDOG_ENV_FILE="$T/env" /usr/local/sbin/homelab-watchdog; then
+            echo "FAIL: the watchdog reported healthy with a missing required service" >&2
+            exit 1
+          fi
+          echo "dry run exited non-zero as expected"
+
+      - name: Verify the real services are all registered
+        run: |
+          set -eu
+          T="$(mktemp -d)"
+          cat > "$T/env" <<EOF
+          CONSUL_ADDR=http://127.0.0.1:8500
+          WATCHED_UNITS=consul nomad docker tailscaled
+          REQUIRED_SERVICES="$REQUIRED_SERVICES"
+          STATE_FILE=$T/state
+          EOF
+          if ! ALERT_ENV_FILE=/dev/null WATCHDOG_ENV_FILE="$T/env" /usr/local/sbin/homelab-watchdog; then
+            echo "the watchdog reports problems (see above); the live alert state is unchanged" >&2
+            exit 1
+          fi
+          echo "all required services are registered in Consul"

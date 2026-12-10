@@ -50,6 +50,18 @@ jobs:
       IAC_DIR: /opt/iac_jonathan
       VARS_FILE: /opt/museum/museum-kalmar.pkrvars.hcl
 
+      # The MinIO server and client images this run deploys, pinned to the
+      # exact tags that "latest" / "latest-release" resolved to when the
+      # 2026-12-10 fix was verified (same manifest digests). Pinned rather
+      # than floating: an upstream "latest" that changes under the Pi is a
+      # silent deploy, and the preflight step below fails fast when a pinned
+      # image stops pulling instead of letting a dead allocation find out.
+      # The --var overrides below beat the gitignored vars file, which may
+      # still hold the broken quay.io pin. Keep in sync with the defaults in
+      # iac_jonathan packs/museum/variables.hcl.
+      MINIO_IMAGE: alpine/minio:RELEASE.2025-10-15T17-29-55Z
+      MC_IMAGE: drpsychick/minio-client:git-1394e949f7c50670bb47d1fa7c863ccc676c84d0
+
       NOMAD_ADDR: https://100.116.81.88:4646
       NOMAD_CACERT: /opt/museum/certs/nomad-ca.pem
       NOMAD_CLIENT_CERT: /opt/museum/certs/nomad-cli.pem
@@ -113,6 +125,58 @@ jobs:
           git -C "$IAC_DIR" reset --hard --quiet origin/main
           echo "iac at $(git -C "$IAC_DIR" rev-parse --short HEAD)"
 
+      - name: "Preflight: verify every image this deploy will pull"
+        run: |
+          set -eu
+          # A registry that starts 401-ing or yanking an image used to surface
+          # as a dead allocation long after the workflow went green (quay.io
+          # auth-gating minio/minio is how the 2026-12-10 outage started).
+          # Probe every image this run will reference before touching the
+          # cluster, so that class of failure shows up here with a clear
+          # message instead.
+          cd "$IAC_DIR"
+          # The images the pack declares, from its defaults — the *_image
+          # variables only. The application "image" variable is excluded: the
+          # build step below always overrides it with a locally built tag.
+          pack_images="$(awk '
+            /^variable "/ { inimg = ($0 ~ /_image"/) }
+            inimg && /^[[:space:]]*default[[:space:]]*=[[:space:]]*"/ {
+              s = $0
+              sub(/^[[:space:]]*default[[:space:]]*=[[:space:]]*"/, "", s)
+              sub(/".*/, "", s)
+              print s
+            }
+          ' packs/museum/variables.hcl)"
+          # The pins this run forces over the pack defaults and over anything
+          # the gitignored vars file on the Pi may still hold.
+          images="$(printf '%s\n%s\n%s\nalpine:3.20\n' \
+            "$pack_images" "$MINIO_IMAGE" "$MC_IMAGE" | sort -u)"
+
+          # Note any image the local vars file pins that this run overrides:
+          # not a failure (the --var wins) but the drift is worth seeing.
+          if [ -r "$VARS_FILE" ]; then
+            grep -E '^[[:space:]]*[a-z_]*image[a-z_]*[[:space:]]*=' "$VARS_FILE" \
+              | sed 's/^/vars file pins: /' || true
+          fi
+
+          fail=0
+          for img in $images; do
+            case "$img" in
+              museum:*|ghcr.io/artback/museum:*) continue ;; # built locally, checked by the build step
+            esac
+            if docker manifest inspect "$img" >/dev/null 2>&1 \
+               || docker pull -q "$img" >/dev/null 2>&1; then
+              echo "pullable: $img"
+            else
+              echo "UNPULLABLE: $img" >&2
+              fail=1
+            fi
+          done
+          [ "$fail" = "0" ] || {
+            echo "aborting before touching the cluster: an image is unavailable (see UNPULLABLE above)" >&2
+            exit 1
+          }
+
       - name: Build the image
         id: build
         run: |
@@ -135,13 +199,15 @@ jobs:
           # it could override the defaults with the broken images (quay.io
           # now 401s the anonymous pull, and the official images are not on
           # Docker Hub). A --var beats the vars file, so this holds the fix
-          # no matter what that file contains.
+          # no matter what that file contains. The pins are job-level env
+          # (see the top of this file): the preflight step already verified
+          # they pull.
           nomad-pack run packs/museum \
             -f "$VARS_FILE" \
             --var image="${{ steps.build.outputs.tag }}" \
             --var seed_mode=${{ inputs.seed_mode || false }} \
-            --var minio_image=alpine/minio:latest-release \
-            --var mc_image=drpsychick/minio-client:latest
+            --var minio_image="$MINIO_IMAGE" \
+            --var mc_image="$MC_IMAGE"
 
       - name: Verify the API is serving
         run: |
@@ -161,7 +227,9 @@ jobs:
           exit 1
 
       - name: Diagnose MinIO (opt-in)
-        if: inputs.diagnose
+        # Runs on any failed step as well: a red deploy without the failing
+        # tasks' logs is the exact situation that cost hours on 2026-12-10.
+        if: inputs.diagnose || failure()
         run: |
           # Not set -e: every probe should run and print, even when the
           # allocation it targets has already been reaped.
