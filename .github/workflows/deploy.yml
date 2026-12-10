@@ -72,15 +72,30 @@ jobs:
       - name: Update the IaC checkout
         run: |
           set -eu
-          # The IaC repository is private, and the token the runner's clone was
-          # set up with expired on 2026-12: the fetch started prompting for a
+          # The IaC repository is private. The token the runner's clone was set
+          # up with expired on 2026-12, so the fetch started prompting for a
           # username the runner cannot answer, and every deploy died in this
-          # step. The run's GITHUB_TOKEN reads the repository and is fresh on
-          # every run, so it cannot outlive itself. Passed as an extra header
-          # rather than embedded in the remote URL: the URL form would leak the
-          # token into any git error message, and it would persist a stale
-          # credential in .git/config after this run's token is revoked.
-          git -C "$IAC_DIR" -c credential.helper= -c "http.https://github.com/.extraheader=Authorization: Bearer ${GITHUB_TOKEN}" fetch --quiet origin main
+          # step.
+          #
+          # Prefer GITHUB_TOKEN when the runner provides it: fresh on every
+          # run, it cannot outlive itself. This self-hosted runner does not set
+          # it (observed 2026-12: "GITHUB_TOKEN: unbound variable"), so fall
+          # back to the IAC_FETCH_TOKEN repository secret. That secret is a
+          # long-lived token and needs rotation when it expires; if the runner
+          # gains GITHUB_TOKEN, delete the secret and this branch becomes dead
+          # code.
+          #
+          # Passed as an extra header rather than embedded in the remote URL:
+          # the URL form would leak the token into any git error message, and
+          # it would persist a stale credential in .git/config after the token
+          # is revoked. credential.helper= keeps a stale helper credential on
+          # the Pi from conflicting with the header.
+          if [ -n "${GITHUB_TOKEN:-}" ]; then
+            TOKEN="$GITHUB_TOKEN"
+          else
+            TOKEN="${IAC_FETCH_TOKEN:?set the IAC_FETCH_TOKEN repository secret}"
+          fi
+          git -C "$IAC_DIR" -c credential.helper= -c "http.https://github.com/.extraheader=Authorization: Bearer $TOKEN" fetch --quiet origin main
           git -C "$IAC_DIR" reset --hard --quiet origin/main
           echo "iac at $(git -C "$IAC_DIR" rev-parse --short HEAD)"
 
