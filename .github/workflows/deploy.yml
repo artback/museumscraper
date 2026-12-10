@@ -158,31 +158,99 @@ jobs:
           # Not set -e: every probe should run and print, even when the
           # allocation it targets has already been reaped.
           set -uo pipefail
+          export NOMAD_CLI_NO_COLOR=1
           if ! command -v nomad >/dev/null 2>&1; then
             # The runner is not guaranteed to have the nomad CLI (only
-            # nomad-pack is installed). Fetch it: the mTLS env vars this
-            # workflow already carries are what the CLI authenticates with.
-            curl -fsSL -o nomad.zip \
-              https://releases.hashicorp.com/nomad/1.11.3/nomad_1.11.3_linux_amd64.zip
-            unzip -oq nomad.zip
-            chmod +x nomad
-            export PATH="$PWD:$PATH"
+            # nomad-pack is installed). Fetch a 2.x build for this runner's
+            # architecture — the earlier fallback fetched a 1.11.3 amd64 zip,
+            # which would not execute on this ARM64 runner. The mTLS env vars
+            # this workflow already carries are what the CLI authenticates with.
+            case "$(uname -m)" in
+              aarch64|arm64) ZIP=nomad_2.1.1_linux_arm64.zip ;;
+              x86_64)        ZIP=nomad_2.1.1_linux_amd64.zip ;;
+              *) echo "no nomad CLI and unsupported arch: $(uname -m)"; ZIP="" ;;
+            esac
+            if [ -n "$ZIP" ]; then
+              curl -fsSL -o nomad.zip \
+                "https://releases.hashicorp.com/nomad/2.1.1/$ZIP"
+              unzip -oq nomad.zip
+              chmod +x nomad
+              export PATH="$PWD:$PATH"
+            fi
           fi
+
+          # The runner's CLI is Nomad 2.x, which reshaped the alloc commands:
+          #   * `nomad alloc list` is gone. Allocation IDs come from the
+          #     Allocations table of `nomad job status` instead, and `nomad
+          #     alloc status` and `nomad alloc logs` accept the (truncated)
+          #     unique prefix that table prints.
+          #   * `nomad alloc logs` wants its flags before the positional
+          #     arguments and value flags in -flag=value form. The task is a
+          #     positional (or -task=<name>), and -job <job> picks an
+          #     allocation of the job, so that shortcut needs no ID at all.
+          echo '=== nomad version ==='
+          nomad version 2>&1 | head -5 || true
+
           echo '=== nomad job status museum ==='
-          nomad job status museum 2>&1 | head -60 || true
-          echo '=== allocations (museum) ==='
-          nomad alloc list 2>&1 | awk 'NR==1 || $4=="museum"' || true
-          for ALLOC in $(nomad alloc list 2>/dev/null | awk '$4=="museum" && $6=="storage" {print $1}' | head -2); do
-            echo "=== alloc $ALLOC ==="
-            nomad alloc status "$ALLOC" 2>&1 | head -60 || true
-            echo '--- minio task log ---'
-            nomad alloc logs "$ALLOC" -task minio -tail 100 2>&1 || true
-            echo '--- minio-init task log ---'
-            nomad alloc logs "$ALLOC" -task minio-init -tail 40 2>&1 || true
+          nomad job status museum 2>&1 | head -200 || true
+
+          # The storage group's allocation IDs, newest first, as "id status"
+          # pairs, parsed from the Allocations table above.
+          STORAGE_ALLOCS="$(nomad job status museum 2>/dev/null |
+            awk '$1 ~ /^[a-f0-9][a-f0-9-]*$/ && $3 == "storage" {print $1, $6}' |
+            head -4)"
+
+          if [ -n "$STORAGE_ALLOCS" ]; then
+            while read -r ALLOC STATUS; do
+              [ -n "$ALLOC" ] || continue
+              echo "=== alloc status: $ALLOC (table status: ${STATUS:-?}) ==="
+              ALLOC_OUT="$(nomad alloc status "$ALLOC" 2>&1)" || true
+              printf '%s\n' "$ALLOC_OUT" | head -100
+              echo '--- minio task log (last 200 lines) ---'
+              nomad alloc logs -tail -n=200 "$ALLOC" minio 2>&1 || true
+              echo '--- minio-init task log (last 40 lines) ---'
+              nomad alloc logs -tail -n=40 "$ALLOC" minio-init 2>&1 || true
+              echo '--- wait-for-kafka task log (last 40 lines) ---'
+              nomad alloc logs -tail -n=40 "$ALLOC" wait-for-kafka 2>&1 || true
+              # The allocation detail's task events survive log-file reaping,
+              # and the driver error in there is where a failed image pull or
+              # port bind shows up. The detail endpoint wants the full 36-char
+              # ID, which the status output above prints on its ID line.
+              FULL_ID="$(printf '%s\n' "$ALLOC_OUT" | sed -n 's/^ID[[:space:]]*=[[:space:]]*\([a-f0-9-]*\).*/\1/p' | head -1)"
+              if [ -n "$FULL_ID" ]; then
+                echo '--- task events (API) ---'
+                curl -fsS --cacert "$NOMAD_CACERT" --cert "$NOMAD_CLIENT_CERT" \
+                  --key "$NOMAD_CLIENT_KEY" \
+                  "${NOMAD_ADDR%/}/v1/allocation/$FULL_ID" 2>/dev/null |
+                  grep -oE '"(DisplayMessage|driver_error|SetupError)":"[^"]*"' |
+                  sed 's/^ *//' | sort -u | head -20 || true
+              fi
+            done <<< "$STORAGE_ALLOCS"
+          else
+            echo '=== no storage allocation IDs parsed; using the -job shortcut ==='
+            for TASK in minio minio-init wait-for-kafka; do
+              echo "--- $TASK log (last 200 lines) ---"
+              nomad alloc logs -job -tail -n=200 museum "$TASK" 2>&1 || true
+            done
+          fi
+
+          # The docker driver keeps container logs until the container is
+          # removed, so the containers are the last resort when the Nomad log
+          # files have been reaped. Nomad names docker containers after the
+          # allocation, so the museum containers are the ones whose names
+          # start with the allocation IDs above.
+          echo '=== docker containers on the node ==='
+          docker ps -a --format '{{.ID}} {{.Names}} {{.Image}} {{.Status}}' 2>/dev/null | head -40 || true
+          for A in $(printf '%s\n' "$STORAGE_ALLOCS" | awk '{print $1}'); do
+            C="$(docker ps -a -q --filter "name=$A" 2>/dev/null | head -1)"
+            [ -n "$C" ] || continue
+            echo "--- container $C (allocation $A) ---"
+            docker inspect --format 'exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' "$C" 2>/dev/null || true
+            docker logs --tail 100 "$C" 2>&1 || true
           done
-          echo '=== docker state of the museum containers ==='
-          docker ps -a --filter "name=museum" --format '{{.Names}} {{.Status}}' || true
-          docker volume ls --filter name=museum || true
+          echo '=== minio images and museum volumes ==='
+          docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -i minio || true
+          docker volume ls --filter name=museum 2>/dev/null || true
 
       - name: Prune old images
         if: always()
