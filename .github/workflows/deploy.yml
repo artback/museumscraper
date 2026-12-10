@@ -70,6 +70,10 @@ jobs:
           fi
 
       - name: Update the IaC checkout
+        # Secrets are not environment variables: without this mapping the
+        # script below would never see IAC_FETCH_TOKEN.
+        env:
+          IAC_FETCH_TOKEN: ${{ secrets.IAC_FETCH_TOKEN }}
         run: |
           set -eu
           # The IaC repository is private. The token the runner's clone was set
