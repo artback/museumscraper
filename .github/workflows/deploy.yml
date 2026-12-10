@@ -26,6 +26,10 @@ on:
         description: "Deploy without the bucket notification and with the enricher stopped"
         type: boolean
         default: false
+      diagnose:
+        description: "After deploying, print the job status and the failing tasks' logs"
+        type: boolean
+        default: false
 
 # One deploy at a time. Two overlapping runs would race each other's
 # nomad-pack invocations, and Nomad rejects a scale or update while another
@@ -147,6 +151,37 @@ jobs:
           done
           echo "API did not become healthy" >&2
           exit 1
+
+      - name: Diagnose MinIO (opt-in)
+        if: inputs.diagnose
+        run: |
+          # Not set -e: every probe should run and print, even when the
+          # allocation it targets has already been reaped.
+          set -uo pipefail
+          if ! command -v nomad >/dev/null 2>&1; then
+            # The runner is not guaranteed to have the nomad CLI (only
+            # nomad-pack is installed). Fetch it: the mTLS env vars this
+            # workflow already carries are what the CLI authenticates with.
+            curl -fsSL -o nomad.zip \
+              https://releases.hashicorp.com/nomad/1.11.3/nomad_1.11.3_linux_amd64.zip
+            unzip -oq nomad.zip
+            chmod +x nomad
+            export PATH="$PWD:$PATH"
+          fi
+          echo '=== nomad job status museum ==='
+          nomad job status museum 2>&1 | head -60 || true
+          echo '=== allocations ==='
+          nomad alloc list -job museum 2>&1 | head -30 || true
+          for ALLOC in $(nomad alloc list -job museum 2>/dev/null | awk '$6=="storage" {print $1}'); do
+            echo "=== alloc $ALLOC ==="
+            nomad alloc status "$ALLOC" 2>&1 | head -40 || true
+            echo '--- minio task log ---'
+            nomad alloc logs "$ALLOC" -task minio -tail 100 2>&1 || true
+          done
+          echo '=== docker state of the museum images and volumes ==='
+          docker ps -a --filter publish=9110 --format '{{.Names}} {{.Status}}' || true
+          docker volume ls --filter name=museum || true
+          df -h /var/lib/docker | tail -1 || true
 
       - name: Prune old images
         if: always()
