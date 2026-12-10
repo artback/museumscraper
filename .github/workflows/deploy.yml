@@ -72,7 +72,15 @@ jobs:
       - name: Update the IaC checkout
         run: |
           set -eu
-          git -C "$IAC_DIR" fetch --quiet origin main
+          # The IaC repository is private, and the token the runner's clone was
+          # set up with expired on 2026-12: the fetch started prompting for a
+          # username the runner cannot answer, and every deploy died in this
+          # step. The run's GITHUB_TOKEN reads the repository and is fresh on
+          # every run, so it cannot outlive itself. Passed as an extra header
+          # rather than embedded in the remote URL: the URL form would leak the
+          # token into any git error message, and it would persist a stale
+          # credential in .git/config after this run's token is revoked.
+          git -C "$IAC_DIR" -c credential.helper= -c "http.https://github.com/.extraheader=Authorization: Bearer ${GITHUB_TOKEN}" fetch --quiet origin main
           git -C "$IAC_DIR" reset --hard --quiet origin/main
           echo "iac at $(git -C "$IAC_DIR" rev-parse --short HEAD)"
 
