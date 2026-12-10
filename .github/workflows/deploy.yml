@@ -170,18 +170,19 @@ jobs:
           fi
           echo '=== nomad job status museum ==='
           nomad job status museum 2>&1 | head -60 || true
-          echo '=== allocations ==='
-          nomad alloc list -job museum 2>&1 | head -30 || true
-          for ALLOC in $(nomad alloc list -job museum 2>/dev/null | awk '$6=="storage" {print $1}'); do
+          echo '=== allocations (museum) ==='
+          nomad alloc list 2>&1 | awk 'NR==1 || $4=="museum"' || true
+          for ALLOC in $(nomad alloc list 2>/dev/null | awk '$4=="museum" && $6=="storage" {print $1}' | head -2); do
             echo "=== alloc $ALLOC ==="
-            nomad alloc status "$ALLOC" 2>&1 | head -40 || true
+            nomad alloc status "$ALLOC" 2>&1 | head -60 || true
             echo '--- minio task log ---'
             nomad alloc logs "$ALLOC" -task minio -tail 100 2>&1 || true
+            echo '--- minio-init task log ---'
+            nomad alloc logs "$ALLOC" -task minio-init -tail 40 2>&1 || true
           done
-          echo '=== docker state of the museum images and volumes ==='
-          docker ps -a --filter publish=9110 --format '{{.Names}} {{.Status}}' || true
+          echo '=== docker state of the museum containers ==='
+          docker ps -a --filter "name=museum" --format '{{.Names}} {{.Status}}' || true
           docker volume ls --filter name=museum || true
-          df -h /var/lib/docker | tail -1 || true
 
       - name: Prune old images
         if: always()
