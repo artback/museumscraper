@@ -35,6 +35,9 @@
 <div id="hud" aria-hidden="true"><span id="hudCount"></span><span id="hudNote"></span></div>
 <div id="announce" class="sr" role="status" aria-live="polite" aria-atomic="true"></div>
 
+<!-- The boot guard runs even if app.js's module graph fails to load, and
+     says so when it did — see bootguard.js. -->
+<script type="module" src="/map/assets/bootguard.js"></script>
 <script src="/map/vendor/maplibre-gl.js"></script>
 <script type="module" src="/map/assets/app.js"></script>
 </body>

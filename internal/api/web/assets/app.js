@@ -10,6 +10,12 @@ import * as hud from "./hud.js";
 import { mount, closeTop, rememberFocus } from "./dock.js";
 import { el, zoomForRadius } from "./util.js";
 
+// Boot mark for bootguard.js: reaching this line means the whole module graph
+// loaded and evaluated (the imports above are hoisted, so this runs only if
+// every one of them succeeded). If a module in the graph failed to load, this
+// line never runs, and the guard is what tells the visitor.
+window.museumAppBooted = true;
+
 // Order is priority: the museum sits above the area it came from, and the area
 // stays behind it rather than being destroyed. Closing a museum used to leave
 // nowhere to go back to, so the way back to "what is in Gothenburg" was to type

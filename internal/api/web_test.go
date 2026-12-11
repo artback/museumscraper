@@ -69,7 +69,7 @@ func TestMapPage_ReferencesAssetsThatExist(t *testing.T) {
 	}
 	page := rec.Body.String()
 
-	for _, want := range []string{"/map/assets/app.css", "/map/assets/app.js"} {
+	for _, want := range []string{"/map/assets/app.css", "/map/assets/app.js", "/map/assets/bootguard.js"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("page does not reference %s", want)
 			continue
@@ -77,5 +77,15 @@ func TestMapPage_ReferencesAssetsThatExist(t *testing.T) {
 		if got := get(t, &fakeCatalogue{}, want); got.Code != http.StatusOK {
 			t.Errorf("page references %s, which serves %d", want, got.Code)
 		}
+	}
+}
+
+// The guard and the app agree on the mark: if app.js stops setting it, the
+// guard reports a dead map on every slow load, and this is the thing that
+// says so here rather than on the page.
+func TestBootMark_AppSetsTheMarkTheGuardWaitsFor(t *testing.T) {
+	rec := get(t, &fakeCatalogue{}, "/map/assets/app.js")
+	if !strings.Contains(rec.Body.String(), "window.museumAppBooted") {
+		t.Error("app.js no longer sets the boot mark bootguard.js waits for")
 	}
 }
