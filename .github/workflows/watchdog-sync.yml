@@ -60,6 +60,12 @@ jobs:
             echo "the checkout's watchdog lacks the required-services check — wrong commit?" >&2
             exit 1
           }
+          # The proof below captures the alert by pointing homelab-alert at an
+          # empty credentials file, where it prints the dropped message to
+          # stderr instead of sending it. Install the current one from the
+          # same checkout so that behavior is guaranteed, not assumed.
+          ALERT_SRC="$IAC_DIR/ansible/roles/resilience/files/homelab-alert"
+          [ -r "$ALERT_SRC" ] || { echo "homelab-alert missing from the IaC checkout: $ALERT_SRC" >&2; exit 1; }
 
           # The script and the env file are root-owned. Run as root when we
           # already are, otherwise through passwordless sudo; if neither works,
@@ -83,6 +89,15 @@ jobs:
             exit 1
           fi
 
+          if as_root cp "$ALERT_SRC" /usr/local/sbin/homelab-alert.new &&
+             as_root chmod 755 /usr/local/sbin/homelab-alert.new &&
+             as_root mv /usr/local/sbin/homelab-alert.new /usr/local/sbin/homelab-alert; then
+            echo "homelab-alert installed"
+          else
+            echo "cannot replace /usr/local/sbin/homelab-alert: the runner needs root or passwordless sudo" >&2
+            exit 1
+          fi
+
           if as_root sh -c 'grep -q "^REQUIRED_SERVICES=" /etc/homelab-watchdog.env'; then
             echo "REQUIRED_SERVICES already present in /etc/homelab-watchdog.env"
           elif as_root sh -c "echo \"REQUIRED_SERVICES=\\\"$REQUIRED_SERVICES\\\"\" >> /etc/homelab-watchdog.env"; then
@@ -93,41 +108,71 @@ jobs:
           fi
           echo '--- env file now reads ---'
           as_root cat /etc/homelab-watchdog.env | sed 's/\(TELEGRAM_TOKEN=\).*/\1<redacted>/; s/\(API_KEY=\).*/\1<redacted>/' || true
+          # An earlier dry-run log carried an unexplained "Usage: nomad" dump
+          # (the 2.x CLI prints that for an unrecognized subcommand). Record
+          # what nomad and systemctl actually are on this runner so the next
+          # occurrence is self-explanatory.
+          echo '--- nomad and systemctl on this runner ---'
+          type -a nomad systemctl 2>&1 || true
 
       - name: Prove the check detects a missing service (dry run, no alert sent)
         run: |
           set -eu
-          # A test env file with one service that does not exist: the watchdog
-          # must flag it and exit 1. ALERT_ENV_FILE points at an empty file so
-          # the homelab-alert child it execs drops the message instead of
-          # sending a Telegram message. The state file is a scratch path, so
-          # the real watchdog state is untouched and its next real run
-          # transition-fires normally.
+          # A complete test env: the real env file (so every variable the
+          # script references exists — it runs with `set -u`, and a partial
+          # test env aborts on the first unset one) with only the two
+          # test-specific values overridden: a guaranteed-missing service,
+          # and a scratch state file, so the real watchdog state and its
+          # transition alerts are untouched.
+          [ -r /etc/homelab-watchdog.env ] || { echo "env file missing" >&2; exit 1; }
           T="$(mktemp -d)"
-          cat > "$T/env" <<EOF
-          CONSUL_ADDR=http://127.0.0.1:8500
-          WATCHED_UNITS=consul nomad docker tailscaled
-          REQUIRED_SERVICES="$REQUIRED_SERVICES no-such-service"
-          STATE_FILE=$T/state
-          EOF
-          if ALERT_ENV_FILE=/dev/null WATCHDOG_ENV_FILE="$T/env" /usr/local/sbin/homelab-watchdog; then
-            echo "FAIL: the watchdog reported healthy with a missing required service" >&2
+          grep -v -e '^REQUIRED_SERVICES=' -e '^STATE_FILE=' /etc/homelab-watchdog.env > "$T/env"
+          echo "REQUIRED_SERVICES=\"$REQUIRED_SERVICES no-such-service\"" >> "$T/env"
+          echo "STATE_FILE=$T/state" >> "$T/env"
+
+          # The alert message is printed by homelab-alert: ALERT_ENV_FILE points at an
+          # empty file, so instead of sending Telegram it drops the message to
+          # stderr — capture it so the proof can name the exact note that
+          # fired. WATCHDOG_SECRETS_FILE points the watchdog at an empty
+          # secrets file too, so nothing it sources can carry credentials the
+          # alerter child would inherit (the feed check also stays out of the
+          # run: it needs MINIFLUX_API_KEY).
+          OUT="$(env -u TELEGRAM_TOKEN -u TELEGRAM_CHAT_ID \
+            ALERT_ENV_FILE=/dev/null WATCHDOG_ENV_FILE="$T/env" \
+            WATCHDOG_SECRETS_FILE=/dev/null \
+            /usr/local/sbin/homelab-watchdog 2>&1)" || true
+          if [ "$(cat "$T/state" 2>/dev/null)" != "unhealthy" ]; then
+            echo "FAIL: the watchdog did not go unhealthy with a missing required service" >&2
+            printf '%s\n' "$OUT" >&2
             exit 1
           fi
-          echo "dry run exited non-zero as expected"
+          if ! grep -q "no-such-service" <<< "$OUT"; then
+            echo "FAIL: the unhealthy state did not name the missing service — something else fired" >&2
+            printf '%s\n' "$OUT" >&2
+            exit 1
+          fi
+          echo "PASS: the required-services check flagged the missing service"
+          printf '%s\n' "$OUT" | tail -5
 
-      - name: Verify the real services are all registered
+      - name: Check the real services are registered (informational)
         run: |
           set -eu
+          # Same complete-env trick, with the real required-services list.
+          # Informational only: a finding here is the watchdog timer's job to
+          # alert on (every 5 minutes, with Telegram) — this workflow only
+          # syncs the script, so an unrelated live problem must not fail it.
           T="$(mktemp -d)"
-          cat > "$T/env" <<EOF
-          CONSUL_ADDR=http://127.0.0.1:8500
-          WATCHED_UNITS=consul nomad docker tailscaled
-          REQUIRED_SERVICES="$REQUIRED_SERVICES"
-          STATE_FILE=$T/state
-          EOF
-          if ! ALERT_ENV_FILE=/dev/null WATCHDOG_ENV_FILE="$T/env" /usr/local/sbin/homelab-watchdog; then
-            echo "the watchdog reports problems (see above); the live alert state is unchanged" >&2
-            exit 1
+          grep -v -e '^REQUIRED_SERVICES=' -e '^STATE_FILE=' /etc/homelab-watchdog.env > "$T/env"
+          echo "REQUIRED_SERVICES=\"$REQUIRED_SERVICES\"" >> "$T/env"
+          echo "STATE_FILE=$T/state" >> "$T/env"
+          OUT="$(env -u TELEGRAM_TOKEN -u TELEGRAM_CHAT_ID \
+            ALERT_ENV_FILE=/dev/null WATCHDOG_ENV_FILE="$T/env" \
+            WATCHDOG_SECRETS_FILE=/dev/null \
+            /usr/local/sbin/homelab-watchdog 2>&1)" || true
+          STATE="$(cat "$T/state" 2>/dev/null || echo '?')"
+          echo "watchdog state: $STATE"
+          printf '%s\n' "$OUT" | tail -15
+          if [ "$STATE" = "unhealthy" ]; then
+            echo "NOTE: the homelab is reporting problems right now (see above); the watchdog timer will keep alerting" >&2
           fi
-          echo "all required services are registered in Consul"
+          echo "watchdog sync complete"

@@ -226,6 +226,64 @@ jobs:
           echo "API did not become healthy" >&2
           exit 1
 
+      - name: Verify the deployment settled
+        run: |
+          set -eu
+          # The canary update strategy (update block in the job spec) auto-reverts
+          # a deployment whose canary never becomes healthy. That is the safety
+          # net working as intended — but it means a failed deploy leaves the job
+          # running the OLD version, the API stays up, and a naive workflow would
+          # go green over a version that never stuck. Poll the cluster's
+          # deployments for this job's current version until none are left in
+          # flight, and fail the run if one ended failed; the diagnose step
+          # (failure()) then carries the failing tasks' logs.
+          #
+          # /v1/deployment/list returns the namespace's deployments in a single
+          # page by default (the API paginates only when a page size is
+          # requested), so one fetch is complete.
+          api() {
+            curl -fsS --cacert "$NOMAD_CACERT" --cert "$NOMAD_CLIENT_CERT" \
+              --key "$NOMAD_CLIENT_KEY" "${NOMAD_ADDR%/}/$1"
+          }
+          VERSION="$(api v1/job/museum | jq -r '.Version')"
+          [ "$VERSION" != "null" ] || { echo "could not read job version from the Nomad API" >&2; exit 1; }
+          echo "job museum is at version $VERSION; waiting for its deployments to settle"
+          settled=0
+          for _ in $(seq 90); do
+            # 90 x 5s = 7.5 min: outlasts the 5-minute healthy deadline, so a
+            # doomed canary has time to fail (and revert) before we give up.
+            # A couple of retries: a transient API blip must not red-line a
+            # deploy that is otherwise healthy; but if the list cannot be read
+            # at all, the deployment cannot be verified, so fail.
+            LIST=""
+            ok=0
+            for _attempt in 1 2 3; do
+              if LIST="$(api v1/deployment/list | jq -r \
+                '.Deployments[] | select(.JobID == "museum") | [.ID, .JobVersion, .Status] | @tsv')"; then
+                ok=1
+                break
+              fi
+              sleep 2
+            done
+            [ "$ok" = "1" ] || { echo "could not read the deployment list from the Nomad API" >&2; exit 1; }
+            FAILED="$(printf '%s\n' "$LIST" | awk -v v="$VERSION" '$2 == v && $3 == "failed" {print $1}')"
+            if [ -n "$FAILED" ]; then
+              echo "deployment(s) failed for job version $VERSION: $FAILED" >&2
+              echo "auto_revert has restored the previous version, which keeps serving;" >&2
+              echo "failing the run so the rollback is not silent (diagnose step follows)" >&2
+              exit 1
+            fi
+            INFLIGHT="$(printf '%s\n' "$LIST" | awk -v v="$VERSION" '$2 == v && ($3 == "pending" || $3 == "running")')"
+            if [ -z "$INFLIGHT" ]; then
+              echo "no in-flight deployments for job version $VERSION: settled"
+              settled=1
+              break
+            fi
+            echo "in flight: $(printf '%s\n' "$INFLIGHT" | tr '\n' ' ')"
+            sleep 5
+          done
+          [ "$settled" = "1" ] || { echo "deployment still in flight after 7.5 minutes" >&2; exit 1; }
+
       - name: Diagnose MinIO (opt-in)
         # Runs on any failed step as well: a red deploy without the failing
         # tasks' logs is the exact situation that cost hours on 2026-12-10.
