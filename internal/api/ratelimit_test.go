@@ -1,6 +1,8 @@
 package api
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 )
@@ -26,6 +28,51 @@ func TestRateLimiter_AllowsBurstThenLimits(t *testing.T) {
 	}
 	if limiter.allow("10.0.0.1") {
 		t.Error("only one token should have refilled")
+	}
+}
+
+// The limiter exists to protect the database, and static web content reads
+// from the binary. A client that has exhausted its allowance for /v1 must
+// still be able to load the page: a 429'd module script does not retry, so
+// one refusal mid page load is a dead application with nothing on it to say
+// why (see staticRoute).
+func TestRateLimit_ExemptsStaticWebFromAnExhaustedClient(t *testing.T) {
+	// One handler, so every request shares one limiter.
+	h := NewServer(&fakeCatalogue{}).Routes()
+
+	refused := 0
+	for range 2 * burstSize {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/museums?lat=0&lon=0", nil))
+		if rec.Code == http.StatusTooManyRequests {
+			refused++
+		}
+	}
+	if refused == 0 {
+		t.Fatal("no /v1 request was refused; the client is not exhausted and the test proves nothing")
+	}
+
+	// The same exhausted client loads the page and its modules. None of them may
+	// be refused by the limiter. The vendor file asks for gzip and 406s this
+	// request without it — that is the handler's own answer, not the limiter's,
+	// so for it the assertion is "not a 429".
+	for _, path := range []string{
+		"/",
+		"/map",
+		"/map/assets/app.js",
+		"/map/assets/bootguard.js",
+		"/map/assets/app.css",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("%s = %d, want 200 for a client exhausted on /v1", path, rec.Code)
+		}
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/map/vendor/maplibre-gl.js", nil))
+	if rec.Code == http.StatusTooManyRequests {
+		t.Error("the vendor file was rate-limited; static content must not be")
 	}
 }
 

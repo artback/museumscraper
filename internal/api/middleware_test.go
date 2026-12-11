@@ -89,6 +89,12 @@ func TestCompression_DoesNotRecompressTheVendoredLibrary(t *testing.T) {
 	if _, err := gzip.NewReader(strings.NewReader(string(body))); err == nil {
 		t.Error("body was compressed twice")
 	}
+	// The body and the 406 for a client that cannot take gzip both depend on
+	// Accept-Encoding, so a proxy must not serve the gzip body to one that did
+	// not ask for it.
+	if vary := rec.Header()["Vary"]; !strings.Contains(strings.Join(vary, ","), "Accept-Encoding") {
+		t.Errorf("vary = %v, want it to include Accept-Encoding", vary)
+	}
 }
 
 func TestMapPage_CarriesASecurityPolicy(t *testing.T) {

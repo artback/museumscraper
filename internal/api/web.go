@@ -131,6 +131,10 @@ func (s *Server) handleVendor(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Encoding", "gzip")
+	// The body and the status both depend on Accept-Encoding (this branch
+	// answers gzip, the 406 below does not), so a proxy must not serve the
+	// gzip body to a client that did not ask for it.
+	w.Header().Add("Vary", "Accept-Encoding")
 	// Immutable: the library is baked into the binary, so a client that has it
 	// never needs to ask again.
 	w.Header().Set("Cache-Control", "public, max-age=604800, immutable")

@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -170,6 +171,12 @@ func withRateLimit(limiter *rateLimiter, next http.Handler) http.Handler {
 			return
 		}
 
+		// Static web content is exempt for the reason in staticRoute.
+		if staticRoute(r.URL.Path) {
+			next.ServeHTTP(w, r)
+			return
+		}
+
 		client := clientAddr(r)
 
 		if !limiter.allow(client) {
@@ -200,4 +207,23 @@ func clientAddr(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// staticRoute is a request for the web application's own content — the map
+// page, its module scripts, its styles and the vendored map library.
+//
+// These are exempt from the limiter for two reasons. One: they read from the
+// binary rather than the database, and the database is the whole reason the
+// limiter exists. Two: a page load is a burst. A browser fetches the page,
+// its stylesheet and a dozen module scripts in parallel over up to six
+// connections, and ES modules do not retry a refusal — a 429'd module
+// rejects its import, the entry module never evaluates, and the application
+// is dead with nothing on the page to say why. That is exactly what happened
+// on 2026-12-11: two of the page's modules were refused mid-load and the map
+// silently failed to start, while every single-request test saw a healthy 200.
+func staticRoute(path string) bool {
+	if path == "/" || path == "/map" {
+		return true
+	}
+	return strings.HasPrefix(path, "/map/")
 }
