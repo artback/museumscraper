@@ -233,56 +233,67 @@ jobs:
           # a deployment whose canary never becomes healthy. That is the safety
           # net working as intended — but it means a failed deploy leaves the job
           # running the OLD version, the API stays up, and a naive workflow would
-          # go green over a version that never stuck. Poll the cluster's
-          # deployments for this job's current version until none are left in
-          # flight, and fail the run if one ended failed; the diagnose step
-          # (failure()) then carries the failing tasks' logs.
+          # go green over a version that never stuck. Poll the job's latest
+          # deployment until it settles, and fail the run if it ended failed; the
+          # diagnose step (failure()) then carries the failing tasks' logs.
           #
-          # /v1/deployment/list returns the namespace's deployments in a single
-          # page by default (the API paginates only when a page size is
-          # requested), so one fetch is complete.
-          api() {
-            curl -fsS --cacert "$NOMAD_CACERT" --cert "$NOMAD_CLIENT_CERT" \
-              --key "$NOMAD_CLIENT_KEY" "${NOMAD_ADDR%/}/$1"
-          }
-          VERSION="$(api v1/job/museum | jq -r '.Version')"
-          [ "$VERSION" != "null" ] || { echo "could not read job version from the Nomad API" >&2; exit 1; }
-          echo "job museum is at version $VERSION; waiting for its deployments to settle"
+          # Uses the nomad CLI (RPC), not the HTTP API: on this cluster
+          # /v1/deployment/list answers 500 (observed 2026-12-11 on Nomad 2.0.4,
+          # and the same error on a local 2.1.1 agent — the deployment lookup
+          # fails server-side with a UUID validation error), while the RPC
+          # commands work.
+          export NOMAD_CLI_NO_COLOR=1
+          if ! command -v nomad >/dev/null 2>&1 \
+             || ! nomad version 2>&1 | head -1 | grep -q '^Nomad v2'; then
+            # The runner is not guaranteed to have the 2.x CLI (only nomad-pack
+            # is installed). Fetch one for this runner's architecture — the mTLS
+            # env vars this workflow already carries are what the CLI
+            # authenticates with.
+            case "$(uname -m)" in
+              aarch64|arm64) ZIP=nomad_2.1.1_linux_arm64.zip ;;
+              x86_64) ZIP=nomad_2.1.1_linux_amd64.zip ;;
+              *) echo "no 2.x nomad CLI and unsupported arch: $(uname -m)" >&2; exit 1 ;;
+            esac
+            curl -fsSL -o nomad.zip "https://releases.hashicorp.com/nomad/2.1.1/$ZIP"
+            unzip -oq nomad.zip
+            chmod +x nomad
+            export PATH="$PWD:$PATH"
+          fi
+
           settled=0
           for _ in $(seq 90); do
             # 90 x 5s = 7.5 min: outlasts the 5-minute healthy deadline, so a
             # doomed canary has time to fail (and revert) before we give up.
-            # A couple of retries: a transient API blip must not red-line a
-            # deploy that is otherwise healthy; but if the list cannot be read
-            # at all, the deployment cannot be verified, so fail.
-            LIST=""
-            ok=0
-            for _attempt in 1 2 3; do
-              if LIST="$(api v1/deployment/list | jq -r \
-                '.Deployments[] | select(.JobID == "museum") | [.ID, .JobVersion, .Status] | @tsv')"; then
-                ok=1
-                break
-              fi
-              sleep 2
-            done
-            [ "$ok" = "1" ] || { echo "could not read the deployment list from the Nomad API" >&2; exit 1; }
-            FAILED="$(printf '%s\n' "$LIST" | awk -v v="$VERSION" '$2 == v && $3 == "failed" {print $1}')"
-            if [ -n "$FAILED" ]; then
-              echo "deployment(s) failed for job version $VERSION: $FAILED" >&2
-              echo "auto_revert has restored the previous version, which keeps serving;" >&2
-              echo "failing the run so the rollback is not silent (diagnose step follows)" >&2
+            OUT="$(nomad job status museum 2>&1)" || {
+              echo "nomad job status failed:" >&2
+              printf '%s\n' "$OUT" >&2
               exit 1
-            fi
-            INFLIGHT="$(printf '%s\n' "$LIST" | awk -v v="$VERSION" '$2 == v && ($3 == "pending" || $3 == "running")')"
-            if [ -z "$INFLIGHT" ]; then
-              echo "no in-flight deployments for job version $VERSION: settled"
-              settled=1
-              break
-            fi
-            echo "in flight: $(printf '%s\n' "$INFLIGHT" | tr '\n' ' ')"
-            sleep 5
+            }
+            # The "Latest Deployment" section of the job status: the deployment
+            # this submission created (or the previous one, if the spec was
+            # unchanged and no new deployment was started).
+            DEP_ID="$(printf '%s\n' "$OUT" | awk '/^Latest Deployment/{f=1} f && /^ID[[:space:]]*=/{print $3; exit}')"
+            DEP_STAT="$(printf '%s\n' "$OUT" | awk '/^Latest Deployment/{f=1} f && /^Status[[:space:]]*=/{print $3; exit}')"
+            case "${DEP_STAT:-none}" in
+              failed)
+                echo "deployment ${DEP_ID:-?} failed; auto_revert restored the previous version, which keeps serving" >&2
+                echo "failing the run so the rollback is not silent (diagnose step follows)" >&2
+                exit 1
+                ;;
+              running|pending|initializing|unblocking|paused|blocked)
+                # In flight, or held by an operator: not settled. The timeout
+                # below fails the run with the status it was stuck in.
+                echo "in flight: deployment ${DEP_ID:-?} ($DEP_STAT)"
+                sleep 5
+                ;;
+              *)
+                echo "latest deployment ${DEP_ID:-none} is ${DEP_STAT:-none}: settled"
+                settled=1
+                break
+                ;;
+            esac
           done
-          [ "$settled" = "1" ] || { echo "deployment still in flight after 7.5 minutes" >&2; exit 1; }
+          [ "$settled" = "1" ] || { echo "deployment ${DEP_STAT:-unknown} not settled after 7.5 minutes" >&2; exit 1; }
 
       - name: Diagnose MinIO (opt-in)
         # Runs on any failed step as well: a red deploy without the failing
