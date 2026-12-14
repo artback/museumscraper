@@ -5,32 +5,31 @@ import * as api from "./api.js";
 import { prefersReducedMotion, haversine } from "./util.js";
 import * as hud from "./hud.js";
 
-// Raster OpenStreetMap tiles, which carry the thing a hand-drawn globe cannot:
-// city names, roads, coastlines at every scale, in the local language.
+// The basemap is a raster tile feed: city names, roads, coastlines at every
+// scale, in the local language — the thing a hand-drawn globe cannot carry.
 //
 // The style is defined here rather than fetched so the application depends on
-// exactly one external thing — the tiles — and that one is swappable. A
-// deployment with a MapTiler or Stadia key should point TILES at it; the OSM
-// community servers are fine for a desktop tool but are not a CDN and their
-// usage policy is explicit about that.
-//
-// One host, not the four lettered ones. Sharding across a.–d. was how HTTP/1.1
-// bought parallel downloads; over HTTP/2, which is what these are served on, it
-// buys four DNS lookups and four TLS handshakes before the first tile appears.
-//
-// The @2x tiles are asked for only where they help. They are 512 px images of
-// the 256 px tile, so on a hidpi screen they are the sharp version of the same
-// tile — but on an ordinary screen they are four times the bytes for nothing.
-const RETINA = (window.devicePixelRatio || 1) > 1 ? "@2x" : "";
+// exactly one external thing — the tiles — and that one is swappable. The
+// default chain below is keyless, because a provider that starts demanding a
+// key is a provider that has already failed somebody — CARTO does exactly
+// that today, and the failure it produces is the shape no status code or
+// event can see: a 200 whose image is a watermark that says "API KEY
+// REQUIRED" (see FALLBACK_BASEMAPS). A deployment that has a key — CARTO's
+// own, or MapTiler's, or Stadia's — points MUSEUM_TILES (and
+// MUSEUM_TILE_ATTRIBUTION) at it; a keyless CARTO URL draws a wall of
+// watermarks and should not be pointed at.
 const TILES = window.MUSEUM_TILES ||
-	["https://basemaps.cartocdn.com/dark_all/{z}/{x}/{y}" + RETINA + ".png"];
+	// Esri's canvas service: a public tile endpoint, no key, no account, no
+	// usage policy a personal tool could trip. The tile path is
+	// level/row/column — {z}/{y}/{x}, not the {z}/{x}/{y} order the raster
+	// convention uses.
+	["https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"];
 
 const TILE_ATTRIBUTION = window.MUSEUM_TILE_ATTRIBUTION ||
-	'© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, ' +
-	'© <a href="https://carto.com/attributions">CARTO</a>';
+	'© <a href="https://www.esri.com">Esri</a>, Maxar, Earthstar Geographics';
 
-// The basemap can die in two ways that leave different traces, and the map
-// must notice both:
+// The basemap can die in ways that leave different traces, and the map must
+// notice them:
 //
 //   A network failure — the host unreachable, a fetch refused — fires the
 //   map's error event, once per failed tile.
@@ -38,27 +37,24 @@ const TILE_ATTRIBUTION = window.MUSEUM_TILE_ATTRIBUTION ||
 //   An HTTP refusal fires nothing at all. MapLibre reads a non-200 tile
 //   answer as "no tile here" the way it reads a 404 at a tile server's
 //   maximum zoom: it draws nothing, raises no event, and the globe simply
-//   has no surface. That is how a provider that starts demanding an API key
-//   presents itself to a visitor who has none.
+//   has no surface.
 //
-// So the watch below listens on two channels — the map's error events, and an
-// active probe that asks the current basemap for a real tile and reads the
-// answer (the three providers all answer cross-origin, so the status is
-// readable where the map's own tile pipeline throws it away) — and when
-// either says the basemap is dead it moves the map to the next source in this
-// chain. The chain's later entries ask for no key and no account, because the
-// moment a provider starts demanding a key it has already failed somebody,
-// and the fallback must not be able to fail the same way.
+//   A key refusal answered with a 200 is the worst shape of all: CARTO
+//   answers a keyless request with a 200 whose image is an "API KEY
+//   REQUIRED" watermark (observed 2026-12-14, every request from a keyless
+//   client). The tiles load "successfully" — the map is a wall of the
+//   watermark with the museum dots on top of it, and nothing in the pipeline
+//   says a thing. That shape cannot be detected from a client that has no
+//   key, which is why the default chain is keyless in the first place, and
+//   why CARTO is not in it.
+//
+// So the watch below listens on two channels — the map's error events, and
+// an active probe that asks the current basemap for a real tile and reads
+// the status (the providers answer cross-origin, so the status is readable
+// where the map's own tile pipeline throws it away) — and when either says
+// the basemap is dead it moves the map to the next source in this chain, and
+// says so, because a silent swap is its own kind of lying.
 const FALLBACK_BASEMAPS = [
-	{
-		name: "Esri dark",
-		// Esri's canvas service is a public tile endpoint: no key, no account,
-		// no usage policy a personal tool could trip. Its tile path is
-		// level/row/column — {z}/{y}/{x}, not the {z}/{x}/{y} order the
-		// raster convention uses.
-		tiles: ["https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"],
-		attribution: '© <a href="https://www.esri.com">Esri</a>, Maxar, Earthstar Geographics',
-	},
 	{
 		name: "OpenStreetMap",
 		// The last resort: the community tiles the page already credits.
@@ -206,7 +202,7 @@ map.on("error", e => console.error("map:", e && e.error ? e.error.message : e));
 // The watch moves the "osm" source down the chain when the current one is
 // dead — and says so, because a silent swap is its own kind of lying.
 const BASEMAPS = [
-	{ name: "CARTO dark", tiles: TILES, attribution: TILE_ATTRIBUTION },
+	{ name: "Esri dark", tiles: TILES, attribution: TILE_ATTRIBUTION },
 	...FALLBACK_BASEMAPS,
 ];
 // The probe is a real request, ten seconds after the map last asked for

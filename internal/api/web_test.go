@@ -118,7 +118,7 @@ func TestGlobe_KeepsTheBasemapFallbackChain(t *testing.T) {
 	got := rec.Body.String()
 
 	for _, want := range []string{
-		"https://server.arcgisonline.com", // the first fallback: no key, no account
+		"https://server.arcgisonline.com", // the default: no key, no account, no watermark
 		"https://tile.openstreetmap.org", // the last resort
 		"removeSource",                // the means by which the dead source is replaced
 		"moveend",                     // the settled pan that re-arms the probe
