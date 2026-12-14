@@ -222,7 +222,7 @@ func clientAddr(r *http.Request) string {
 // on 2026-12-11: two of the page's modules were refused mid-load and the map
 // silently failed to start, while every single-request test saw a healthy 200.
 func staticRoute(path string) bool {
-	if path == "/" || path == "/map" {
+	if path == "/" || path == "/map" || path == "/favicon.ico" {
 		return true
 	}
 	return strings.HasPrefix(path, "/map/")

@@ -29,6 +29,46 @@ const TILE_ATTRIBUTION = window.MUSEUM_TILE_ATTRIBUTION ||
 	'© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, ' +
 	'© <a href="https://carto.com/attributions">CARTO</a>';
 
+// The basemap can die in two ways that leave different traces, and the map
+// must notice both:
+//
+//   A network failure — the host unreachable, a fetch refused — fires the
+//   map's error event, once per failed tile.
+//
+//   An HTTP refusal fires nothing at all. MapLibre reads a non-200 tile
+//   answer as "no tile here" the way it reads a 404 at a tile server's
+//   maximum zoom: it draws nothing, raises no event, and the globe simply
+//   has no surface. That is how a provider that starts demanding an API key
+//   presents itself to a visitor who has none.
+//
+// So the watch below listens on two channels — the map's error events, and an
+// active probe that asks the current basemap for a real tile and reads the
+// answer (the three providers all answer cross-origin, so the status is
+// readable where the map's own tile pipeline throws it away) — and when
+// either says the basemap is dead it moves the map to the next source in this
+// chain. The chain's later entries ask for no key and no account, because the
+// moment a provider starts demanding a key it has already failed somebody,
+// and the fallback must not be able to fail the same way.
+const FALLBACK_BASEMAPS = [
+	{
+		name: "Esri dark",
+		// Esri's canvas service is a public tile endpoint: no key, no account,
+		// no usage policy a personal tool could trip. Its tile path is
+		// level/row/column — {z}/{y}/{x}, not the {z}/{x}/{y} order the
+		// raster convention uses.
+		tiles: ["https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"],
+		attribution: '© <a href="https://www.esri.com">Esri</a>, Maxar, Earthstar Geographics',
+	},
+	{
+		name: "OpenStreetMap",
+		// The last resort: the community tiles the page already credits.
+		// Light rather than dark — at this depth the basemap is background,
+		// and "something loads" beats "the right thing loads".
+		tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
+		attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+	},
+];
+
 // The dots need crediting as well as the map under them, and it is easy to miss
 // that they are two different things: the tile credit above covers the
 // basemap, while every museum drawn on it comes from Wikidata, Wikipedia and
@@ -159,6 +199,132 @@ export const map = new maplibregl.Map({
 // visible rather than swallowed, since a map that fails silently is just a
 // black rectangle.
 map.on("error", e => console.error("map:", e && e.error ? e.error.message : e));
+
+// The basemap is the one dependency this page does not control, and a dead
+// basemap used to read as an empty map: no event, no error tile, just a
+// globe with no surface (see FALLBACK_BASEMAPS for the two failure shapes).
+// The watch moves the "osm" source down the chain when the current one is
+// dead — and says so, because a silent swap is its own kind of lying.
+const BASEMAPS = [
+	{ name: "CARTO dark", tiles: TILES, attribution: TILE_ATTRIBUTION },
+	...FALLBACK_BASEMAPS,
+];
+// The probe is a real request, ten seconds after the map last asked for
+// tiles: long enough that a healthy provider on any network this page runs
+// on has answered, short enough that a visitor with none is moved, not stuck.
+const BASEMAP_PROBE_DELAY_MS = 10000;
+// The probe's own deadline, separate from the delay above: a provider that
+// accepts the connection and then hangs is dead for all the map cares about.
+const BASEMAP_PROBE_TIMEOUT_MS = 8000;
+// Four failed tiles is a dead provider, not a dropped packet: the first view
+// asks for a few dozen, and a healthy provider does not lose four of them.
+const BASEMAP_ERROR_LIMIT = 4;
+
+let basemapIndex = 0;
+let basemapErrors = 0;
+let basemapProbe = 0;
+let unavailableNoted = false;
+
+const basemapHost = i => {
+	const m = BASEMAPS[i].tiles[0].match(/^https?:\/\/[^/]+/);
+	return m ? m[0] : "";
+};
+
+// A real tile of the current basemap, at zoom 1 where the coordinates are in
+// range for every provider. A cross-origin fetch — all three providers answer
+// with Access-Control-Allow-Origin: *, which is also why the CSP lists them in
+// connect-src — so the status is readable: a 401/403/404 (the shape an API-key
+// demand takes) shows up here where the map's own tile pipeline throws it
+// away.
+async function basemapAlive(i) {
+	const url = BASEMAPS[i].tiles[0].replace("{z}", "1").replace("{x}", "0").replace("{y}", "0");
+	try {
+		const controller = new AbortController();
+		const timer = setTimeout(() => controller.abort(), BASEMAP_PROBE_TIMEOUT_MS);
+		const res = await fetch(url, { mode: "cors", cache: "no-store", signal: controller.signal });
+		clearTimeout(timer);
+		return res.ok;
+	} catch (_) {
+		return false;
+	}
+}
+
+function scheduleBasemapProbe() {
+	clearTimeout(basemapProbe);
+	basemapProbe = setTimeout(async () => {
+		if (await basemapAlive(basemapIndex)) {
+			// The current basemap answers. A stale "unavailable" note is now
+			// wrong, and is cleared rather than left to describe a world that
+			// no longer is.
+			if (unavailableNoted) {
+				hud.setNote("");
+				hud.say("The basemap is loading again.");
+				unavailableNoted = false;
+			}
+			return;
+		}
+		if (basemapIndex >= BASEMAPS.length - 1) {
+			// The last source is dead too. There is nowhere left to switch to,
+			// so say the thing instead of drawing a surfaceless globe.
+			hud.setNote("basemap unavailable — reload the page");
+			hud.say("The map's basemap is unavailable. The museums are still shown; reload the page to try again.");
+			unavailableNoted = true;
+			return;
+		}
+		switchBasemap();
+	}, BASEMAP_PROBE_DELAY_MS);
+}
+
+function switchBasemap() {
+	basemapIndex += 1;
+	basemapErrors = 0;
+	const b = BASEMAPS[basemapIndex];
+	const id = "osm";
+	// The source is replaced rather than reconfigured: reconfiguring it (setTiles)
+	// re-initialises it in place, and the tiles that had just failed remain in
+	// its cache in a state the renderer then chokes on — an uncaught error in
+	// the render loop on every frame. A fresh source starts with no tiles and
+	// no history, and the old one, poison cache and all, is discarded.
+	if (map.getLayer(id)) map.removeLayer(id);
+	if (map.getSource(id)) map.removeSource(id);
+	map.addSource(id, {
+		type: "raster",
+		tiles: b.tiles,
+		// 256, which is the area the tile actually covers — see the source
+		// declaration above.
+		tileSize: 256,
+		maxzoom: 19,
+		// The data credit belongs to the dots, not to the basemap under them,
+		// so it travels with every source the layer ends up on.
+		attribution: b.attribution + " | " + DATA_ATTRIBUTION,
+	});
+	// Under the museum layers: the dots belong on top of whatever the basemap
+	// turns out to be. museum-glow is the first one build() adds, and by the
+	// time a switch is possible it has been; the guard keeps an early switch
+	// from throwing on a missing before-id.
+	const before = map.getLayer("museum-glow") ? "museum-glow" : undefined;
+	map.addLayer({ id: id, type: "raster", source: id }, before);
+	hud.setNote("basemap: " + b.name + " — the usual one is not loading");
+	hud.say("The usual basemap is not loading; the map is showing " + b.name + " instead.");
+	scheduleBasemapProbe();
+}
+
+// The error channel: a network-level tile failure, one event per failed tile.
+// Counted only for the source currently in use, so in-flight failures from a
+// source the watch has just left behind do not steer the next switch.
+map.on("error", e => {
+	const msg = e && e.error ? String(e.error.message || "") : "";
+	if (!msg.includes(basemapHost(basemapIndex))) return;
+	basemapErrors += 1;
+	if (basemapErrors >= BASEMAP_ERROR_LIMIT && basemapIndex < BASEMAPS.length - 1) switchBasemap();
+});
+
+// Armed at boot, re-armed on every settled pan, and re-armed after a switch.
+// A provider that starts refusing the map's tiles mid-session leaves no event
+// behind, so a settled pan — the moment the map knows it is asking for
+// something — is the moment the probe is armed.
+scheduleBasemapProbe();
+map.on("moveend", scheduleBasemapProbe);
 
 // MapLibre measures its container once, at construction, and afterwards only
 // watches the window. A container that has no size yet at that moment — a

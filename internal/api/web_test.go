@@ -69,7 +69,7 @@ func TestMapPage_ReferencesAssetsThatExist(t *testing.T) {
 	}
 	page := rec.Body.String()
 
-	for _, want := range []string{"/map/assets/app.css", "/map/assets/app.js", "/map/assets/bootguard.js"} {
+	for _, want := range []string{"/map/assets/app.css", "/map/assets/app.js", "/map/assets/bootguard.js", "/favicon.ico"} {
 		if !strings.Contains(page, want) {
 			t.Errorf("page does not reference %s", want)
 			continue
@@ -87,5 +87,44 @@ func TestBootMark_AppSetsTheMarkTheGuardWaitsFor(t *testing.T) {
 	rec := get(t, &fakeCatalogue{}, "/map/assets/app.js")
 	if !strings.Contains(rec.Body.String(), "window.museumAppBooted") {
 		t.Error("app.js no longer sets the boot mark bootguard.js waits for")
+	}
+}
+
+// Browsers ask for /favicon.ico whether or not the page links one. A 404
+// there is a console error on every page load; the handler's answer is the
+// icon, not the not-found handler's.
+func TestFavicon_ServesTheIcon(t *testing.T) {
+	rec := get(t, &fakeCatalogue{}, "/favicon.ico")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "image/svg+xml" {
+		t.Errorf("content type = %q, want image/svg+xml", got)
+	}
+	if rec.Body.Len() == 0 {
+		t.Error("icon is empty")
+	}
+}
+
+// The basemap's only external dependency is the tile provider, and the
+// provider can fail in a way the map's own error event cannot see — an HTTP
+// refusal such as a key requirement fires no event at all, and the globe
+// simply stops having a surface. The fallback chain in globe.js is what
+// catches that shape, and this is the thing that says here rather than on
+// the page if the chain or its detector is removed: a provider that starts
+// demanding a key must never again meet a map that fails silently.
+func TestGlobe_KeepsTheBasemapFallbackChain(t *testing.T) {
+	rec := get(t, &fakeCatalogue{}, "/map/assets/globe.js")
+	got := rec.Body.String()
+
+	for _, want := range []string{
+		"https://server.arcgisonline.com", // the first fallback: no key, no account
+		"https://tile.openstreetmap.org", // the last resort
+		"removeSource",                // the means by which the dead source is replaced
+		"moveend",                     // the settled pan that re-arms the probe
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("globe.js no longer carries %q; the basemap fallback is gone", want)
+		}
 	}
 }

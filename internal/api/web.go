@@ -48,15 +48,23 @@ var assetTypes = map[string]string{
 // script-src needs no 'unsafe-inline': the page's own code is served as modules
 // from this origin, so nothing inline is executable. Styles do need it, because
 // both MapLibre and this page set style attributes on elements they create.
+// The basemap hosts are the policy's only three https entries, and they are
+// the same three the page's basemap chain knows — the primary and the two
+// fallbacks in globe.js. A host that may serve the basemap but is missing
+// here does not fail loudly: the fallback's tiles are blocked by this policy
+// before they can load, and the map falls through to "basemap unavailable"
+// on a network that was fine. The two are changed together.
 const contentPolicy = "default-src 'self'; " +
 	"script-src 'self'; " +
 	"style-src 'self' 'unsafe-inline'; " +
-	"img-src 'self' data: blob: https://basemaps.cartocdn.com; " +
-	// The tile host belongs in connect-src as well as img-src: MapLibre fetches
-	// raster tiles with fetch() so it can decode them off the main thread, and
-	// a policy that lists them only as images blocks every one of them — which
-	// leaves a globe with no surface and nothing on screen to say why.
-	"connect-src 'self' https://basemaps.cartocdn.com https://demotiles.maplibre.org; " +
+	"img-src 'self' data: blob: https://basemaps.cartocdn.com https://server.arcgisonline.com https://tile.openstreetmap.org; " +
+	// The tile hosts belong in connect-src as well as img-src: MapLibre
+	// fetches raster tiles with fetch() so it can decode them off the main
+	// thread, and the basemap watch's probe fetches a tile cross-origin to
+	// read a status the map's own tile pipeline throws away. A policy that
+	// lists them only as images blocks every one of them — which leaves a
+	// globe with no surface and nothing on screen to say why.
+	"connect-src 'self' https://basemaps.cartocdn.com https://server.arcgisonline.com https://tile.openstreetmap.org https://demotiles.maplibre.org; " +
 	"worker-src blob:; child-src blob:; " +
 	"base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 
@@ -71,6 +79,22 @@ func (s *Server) handleMap(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Write(mapPage)
 }
+
+// handleFavicon answers the browser's automatic icon request.
+//
+// Browsers ask for /favicon.ico whether or not the page links one, and a 404
+// there is a console error on every page load — noise on the very channel a
+// visitor uses to see what is failing. The icon is the map's own mark: the
+// museum dot on the page's own sky.
+func (s *Server) handleFavicon(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "image/svg+xml")
+	// Not cached, for the same reason the page is not: it is small, served
+	// locally, and a stale icon after a change is a confusing thing to debug.
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Write(faviconIcon)
+}
+
+var faviconIcon = []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="13" fill="#0b1c38"/><circle cx="16" cy="16" r="13" fill="none" stroke="#1b3358" stroke-width="2"/><circle cx="12.5" cy="12.5" r="3.5" fill="#ffb454"/></svg>`)
 
 // handleAsset serves the page's stylesheet and modules.
 //

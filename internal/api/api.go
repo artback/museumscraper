@@ -131,6 +131,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /map", s.handleMap)
 	mux.HandleFunc("GET /map/vendor/{file}", s.handleVendor)
 	mux.HandleFunc("GET /map/assets/{file}", s.handleAsset)
+	mux.HandleFunc("GET /favicon.ico", s.handleFavicon)
 	mux.HandleFunc("GET /{$}", s.handleMap)
 	mux.HandleFunc("GET /v1/exhibitions", s.handleExhibitions)
 	mux.HandleFunc("GET /v1/search", s.handleSearch)

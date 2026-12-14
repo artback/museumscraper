@@ -114,3 +114,38 @@ func TestMapPage_CarriesASecurityPolicy(t *testing.T) {
 		t.Errorf("x-content-type-options = %q, want nosniff", got)
 	}
 }
+
+// The policy and the basemap chain in globe.js are two halves of one contract
+// (see contentPolicy): every host that may serve the basemap must be allowed
+// by the policy. A host missing here does not fail loudly — the fallback's
+// tiles and the watch's probe are blocked by the policy before they can load,
+// and the map falls through to "basemap unavailable" on a network that was
+// fine.
+func TestMapPage_PolicyAllowsEveryBasemapHost(t *testing.T) {
+	rec := get(t, &fakeCatalogue{}, "/map")
+
+	directives := map[string][]string{}
+	for _, part := range strings.Split(rec.Header().Get("Content-Security-Policy"), ";") {
+		fields := strings.Fields(strings.TrimSpace(part))
+		if len(fields) < 2 {
+			continue
+		}
+		directives[fields[0]] = fields[1:]
+	}
+
+	hosts := []string{"https://basemaps.cartocdn.com", "https://server.arcgisonline.com", "https://tile.openstreetmap.org"}
+	for _, host := range hosts {
+		for _, directive := range []string{"img-src", "connect-src"} {
+			allowed := false
+			for _, entry := range directives[directive] {
+				if entry == host {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				t.Errorf("policy does not allow %s for %s; the basemap fallback is blocked by the page's own policy", host, directive)
+			}
+		}
+	}
+}
